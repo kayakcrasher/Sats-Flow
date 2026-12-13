@@ -100,9 +100,18 @@ class Bitcoin:
     def backend(self) -> BitcoinBackend:
         return self._backend
 
-    def new_address(self, label: str) -> str:
-        """Generate a fresh receive address for a donation."""
+    def new_address(
+        self, label: str, derivation_index: int | None = None
+    ) -> str:
+        """Generate a receive address, optionally at a persisted xpub index."""
         try:
+            if derivation_index is not None:
+                derive_at_index = getattr(self._backend, "get_address_at_index", None)
+                if derive_at_index is None:
+                    raise BitcoinError(
+                        "configured Bitcoin backend does not support indexed addresses"
+                    )
+                return derive_at_index(label, derivation_index)
             return self._backend.get_new_address(label)
         except BitcoinBackendError as exc:
             raise BitcoinError(str(exc)) from exc

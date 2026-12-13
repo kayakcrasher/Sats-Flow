@@ -87,8 +87,14 @@ async def create_invoice(
     label = f"inv-{slug}-{secrets.token_hex(4)}"
     try:
         if coin == "BTC":
+            if not user.btc_xpub:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Add a Bitcoin watch-only account xpub in Settings first.",
+                )
+            btc_index = db.bump_btc_index(user.id)
             btc = Bitcoin(xpub=user.btc_xpub)
-            address = btc.new_address(label)
+            address = btc.new_address(label, derivation_index=btc_index)
         else:
             address = _load_xmr().new_address(label)
     except (BitcoinError, MoneroError) as exc:

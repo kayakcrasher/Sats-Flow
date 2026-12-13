@@ -14,6 +14,15 @@ PRICE_CACHE_TTL = int(os.getenv("SATFLOW_PRICE_CACHE_TTL", "60"))
 
 # --- Bitcoin backend ---
 BTC_BACKEND = os.getenv("SATFLOW_BTC_BACKEND", "public")   # "public" | "node"
+BTC_NETWORK = os.getenv("SATFLOW_BTC_NETWORK", "signet").strip().lower()
+if BTC_NETWORK not in {"signet", "mainnet"}:
+    raise ValueError("SATFLOW_BTC_NETWORK must be signet or mainnet")
+BTC_API_URL = (
+    "https://mempool.space/signet/api"
+    if BTC_NETWORK == "signet"
+    else "https://mempool.space/api"
+)
+BTC_ADDRESS_HRP = "tb" if BTC_NETWORK == "signet" else "bc"
 BTC_NODE_RPC = os.getenv("SATFLOW_BTC_NODE_RPC", "")
 ELECTRS_URL = os.getenv("SATFLOW_ELECTRS_URL", "")
 BTC_XPUB = os.getenv("SATFLOW_BTC_XPUB", "")

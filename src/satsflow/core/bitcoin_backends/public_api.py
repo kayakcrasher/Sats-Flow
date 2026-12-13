@@ -12,6 +12,7 @@ from dataclasses import dataclass
 
 import requests
 
+from satsflow import config
 from satsflow.core.bip32 import Bip32Error, xpub_receive_address
 from satsflow.core.bitcoin_backends.base import (
     AddressGenerationError,
@@ -22,7 +23,7 @@ from satsflow.core.bitcoin_backends.base import (
     PaymentStatus,
 )
 
-MEMPOOL_API = "https://mempool.space/api"
+MEMPOOL_API = config.BTC_API_URL
 REQUEST_TIMEOUT = 8.0
 
 
@@ -53,12 +54,18 @@ class PublicAPIBackend(BitcoinBackend):
         self._xpub = xpub
 
     def get_new_address(self, label: str) -> str:
-        index = self._next_index
-        self._next_index += 1
+        return self.get_address_at_index(label, self._next_index)
+
+    def get_address_at_index(self, label: str, index: int) -> str:
+        if index < 0:
+            raise AddressGenerationError("derivation index must be non-negative")
+        self._next_index = max(self._next_index, index + 1)
 
         if self._xpub:
             try:
-                address = xpub_receive_address(self._xpub, index)
+                address = xpub_receive_address(
+                    self._xpub, index, hrp=config.BTC_ADDRESS_HRP
+                )
             except Bip32Error as exc:
                 raise AddressGenerationError(f"xpub derivation failed: {exc}") from exc
         else:
@@ -84,19 +91,31 @@ class PublicAPIBackend(BitcoinBackend):
         min_confirmations: int = 1,
     ) -> PaymentResult:
         try:
-            stats = self._fetch_address_stats(address)
+            txs = self._fetch_address_txs(address)
+            tip_height = self._fetch_tip_height()
         except BitcoinBackendError:
             raise
         except Exception as exc:
             raise PaymentCheckError(str(exc)) from exc
 
-        funded = stats["funded_sats"]
-        spent = stats["spent_sats"]
-        received = funded - spent
+        payments: list[tuple[int, int, str | None]] = []
+        for tx in txs:
+            status_data = tx.get("status") or {}
+            confirmed = bool(status_data.get("confirmed"))
+            block_height = status_data.get("block_height")
+            confirmations = (
+                max(0, tip_height - int(block_height) + 1)
+                if confirmed and block_height is not None
+                else 0
+            )
+            txid = tx.get("txid")
+            for output in tx.get("vout", []):
+                if output.get("scriptpubkey_address") == address:
+                    value = int(output.get("value", 0))
+                    if value > 0:
+                        payments.append((value, confirmations, txid))
 
-        chain = stats["chain_stats"]
-        confirmations = self._estimate_confirmations(chain)
-
+        received = sum(value for value, _, _ in payments)
         if received == 0:
             return PaymentResult(
                 status=PaymentStatus.NOT_FOUND,
@@ -106,21 +125,43 @@ class PublicAPIBackend(BitcoinBackend):
                 txid=None,
             )
 
-        if received < expected_sats:
-            status = PaymentStatus.UNDERPAID
-        elif received > expected_sats:
-            status = PaymentStatus.OVERPAID
-        elif confirmations >= min_confirmations:
-            status = PaymentStatus.CONFIRMED
-        else:
+        eligible = sorted(
+            (p for p in payments if p[1] >= min_confirmations),
+            key=lambda p: p[1],
+            reverse=True,
+        )
+        eligible_total = sum(value for value, _, _ in eligible)
+
+        if eligible_total >= expected_sats:
+            accumulated = 0
+            confirmations = 0
+            txid = None
+            for value, confs, candidate_txid in eligible:
+                accumulated += value
+                confirmations = confs
+                txid = candidate_txid
+                if accumulated >= expected_sats:
+                    break
+            status = (
+                PaymentStatus.OVERPAID
+                if eligible_total > expected_sats
+                else PaymentStatus.CONFIRMED
+            )
+        elif received >= expected_sats:
             status = PaymentStatus.PENDING
+            confirmations = max((confs for _, confs, _ in payments), default=0)
+            txid = next((tx for _, _, tx in payments if tx), None)
+        else:
+            status = PaymentStatus.UNDERPAID
+            confirmations = max((confs for _, confs, _ in payments), default=0)
+            txid = next((tx for _, _, tx in payments if tx), None)
 
         return PaymentResult(
             status=status,
             received_sats=received,
             expected_sats=expected_sats,
             confirmations=confirmations,
-            txid=None,
+            txid=txid,
         )
 
     def get_balance(self, address: str) -> int:
@@ -155,6 +196,35 @@ class PublicAPIBackend(BitcoinBackend):
             "chain_stats": chain,
             "mempool_stats": mempool,
         }
+
+    def _fetch_address_txs(self, address: str) -> list[dict]:
+        url = f"{MEMPOOL_API}/address/{address}/txs"
+        try:
+            resp = self._session.get(url, timeout=REQUEST_TIMEOUT)
+        except requests.RequestException as exc:
+            raise PaymentCheckError(f"request failed: {exc}") from exc
+        if resp.status_code != 200:
+            raise PaymentCheckError(f"http {resp.status_code} for {address}")
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise PaymentCheckError("response not valid JSON") from exc
+        if not isinstance(data, list):
+            raise PaymentCheckError("transaction response was not a list")
+        return data
+
+    def _fetch_tip_height(self) -> int:
+        url = f"{MEMPOOL_API}/blocks/tip/height"
+        try:
+            resp = self._session.get(url, timeout=REQUEST_TIMEOUT)
+        except requests.RequestException as exc:
+            raise PaymentCheckError(f"request failed: {exc}") from exc
+        if resp.status_code != 200:
+            raise PaymentCheckError(f"http {resp.status_code} reading block tip")
+        try:
+            return int(resp.text.strip())
+        except ValueError as exc:
+            raise PaymentCheckError("block tip response was not an integer") from exc
 
     @staticmethod
     def _estimate_confirmations(chain_stats: dict) -> int:

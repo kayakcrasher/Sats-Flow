@@ -53,6 +53,8 @@ def parse_xpub(xpub: str) -> XpubKey:
         bytes.fromhex("04b24746"),  # zpub
         bytes.fromhex("049d7cb2"),  # ypub
         bytes.fromhex("0295b43f"),  # Ypub
+        bytes.fromhex("043587cf"),  # tpub (testnet / signet)
+        bytes.fromhex("045f1cf6"),  # vpub (native segwit testnet / signet)
     }
     if version not in known:
         raise Bip32Error(f"unsupported xpub version bytes: {version.hex()}")
@@ -124,7 +126,7 @@ def pubkey_to_p2wpkh(pubkey: bytes, hrp: str = "bc") -> str:
 
 
 def xpub_receive_address(xpub: str, index: int, hrp: str = "bc") -> str:
-    """Derive m/.../0/<index> from an account-level xpub. Returns bc1q..."""
+    """Derive m/.../0/<index> from an account-level extended public key."""
     if index < 0 or index >= HARDENED:
         raise Bip32Error("index must be in [0, 2^31)")
     account = parse_xpub(xpub)

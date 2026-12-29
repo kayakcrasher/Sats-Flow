@@ -8,6 +8,7 @@ import requests
 
 from satsflow.core.bitcoin import BitcoinError, split_fee
 from satsflow.core.bitcoin_backends.base import (
+    AddressGenerationError,
     PaymentCheckError,
     PaymentStatus,
 )
@@ -76,23 +77,47 @@ def mempool_ok(funded: int = 0, spent: int = 0, tx_count: int = 0) -> Mock:
     return r
 
 
-def mempool_mempool_only(funded: int = 0, tx_count: int = 0) -> Mock:
-    """Response where funds are only in mempool (0 confs)."""
+TIP_HEIGHT = 800_000
+
+
+def esplora_tx(
+    value: int,
+    *,
+    address: str = "bc1qtest",
+    block_height: int | None = None,
+    txid: str | None = None,
+    extra_outputs: list[dict] | None = None,
+) -> dict:
+    """One entry of /address/<addr>/txs, paying `address` `value` sats.
+
+    `block_height=None` means the tx is still in the mempool (0 confs).
+    """
+    status: dict = {"confirmed": block_height is not None}
+    if block_height is not None:
+        status["block_height"] = block_height
+    vout = [{"scriptpubkey_address": address, "value": value}]
+    if extra_outputs:
+        vout.extend(extra_outputs)
+    return {
+        "txid": txid or f"{value:064x}",
+        "status": status,
+        "vout": vout,
+    }
+
+
+def tx_list(*txs: dict) -> Mock:
+    """Response for /address/<addr>/txs."""
     r = Mock()
     r.status_code = 200
-    r.json.return_value = {
-        "address": "bc1qdevtest",
-        "chain_stats": {
-            "funded_txo_sum": 0,
-            "spent_txo_sum": 0,
-            "tx_count": 0,
-        },
-        "mempool_stats": {
-            "funded_txo_sum": funded,
-            "spent_txo_sum": 0,
-            "tx_count": tx_count,
-        },
-    }
+    r.json.return_value = list(txs)
+    return r
+
+
+def tip_height(height: int = TIP_HEIGHT) -> Mock:
+    """Response for /blocks/tip/height."""
+    r = Mock()
+    r.status_code = 200
+    r.text = str(height)
     return r
 
 
@@ -136,6 +161,13 @@ def backend(fake_session, monkeypatch):
 # Address generation
 # ---------------------------------------------------------------------------
 
+# BIP84 test vector — same xpub used in tests/test_bip32.py
+ZPUB = (
+    "zpub6rFR7y4Q2AijBEqTUquhVz398htDFrtymD9xYYfG1m4wAcvPhXNfE3EfH1r1ADqtfSdVC"
+    "ToUG868RvUUkgDKf31mGDtKsAYz2oz2AGutZYs"
+)
+
+
 class TestAddressGeneration:
     def test_returns_address(self, backend):
         addr = backend.get_new_address("invoice-1")
@@ -154,22 +186,55 @@ class TestAddressGeneration:
         assert a != b
         assert backend._next_index == 2
 
-    def test_xpub_derives_real_address(self, fake_session):
-        # BIP84 test vector — same xpub used in tests/test_bip32.py
-        xpub = (
-            "zpub6rFR7y4Q2AijBEqTUquhVz398htDFrtymD9xYYfG1m4wAcvPhXNfE3EfH1r1ADqtfSdVC"
-            "ToUG868RvUUkgDKf31mGDtKsAYz2oz2AGutZYs"
-        )
-        b = PublicAPIBackend(session=fake_session, xpub=xpub)
+    def test_xpub_derives_real_address(self, fake_session, monkeypatch):
+        monkeypatch.setattr("satsflow.config.BTC_ADDRESS_HRP", "bc")
+        b = PublicAPIBackend(session=fake_session, xpub=ZPUB)
         addr0 = b.get_new_address("inv")
         addr1 = b.get_new_address("inv")
         assert addr0 == "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu"
         assert addr1 == "bc1qnjg0jd8228aq7egyzacy8cys3knf9xvrerkf9g"
 
+    def test_xpub_uses_testnet_hrp(self, fake_session, monkeypatch):
+        # Signet/testnet addresses must not be mainnet-encoded.
+        monkeypatch.setattr("satsflow.config.BTC_ADDRESS_HRP", "tb")
+        b = PublicAPIBackend(session=fake_session, xpub=ZPUB)
+        addr0 = b.get_new_address("inv")
+        assert addr0 == "tb1qcr8te4kr609gcawutmrza0j4xv80jy8zmfp6l0"
+
     def test_invalid_xpub_raises(self, fake_session):
         b = PublicAPIBackend(session=fake_session, xpub="not-a-real-xpub")
         with pytest.raises(Exception, match="xpub derivation failed"):
             b.get_new_address("inv")
+
+
+class TestAddressAtIndex:
+    def test_explicit_index_advances_counter(self, backend):
+        backend.get_address_at_index("inv", 5)
+        assert backend._next_index == 6
+
+    def test_explicit_index_is_stable(self, fake_session, monkeypatch):
+        # With a real xpub the address depends only on the index, so a
+        # restarted process re-derives the same address for the same row.
+        monkeypatch.setattr("satsflow.config.BTC_ADDRESS_HRP", "bc")
+        b = PublicAPIBackend(session=fake_session, xpub=ZPUB)
+        a = b.get_address_at_index("inv", 3)
+        c = b.get_address_at_index("other-label", 3)
+        assert a == c
+
+    def test_dev_placeholder_is_label_dependent(self, backend):
+        # Placeholders hash "label:index", so they must differ per label.
+        a = backend.get_address_at_index("inv", 3)
+        b = backend.get_address_at_index("other-label", 3)
+        assert a != b
+
+    def test_lower_index_does_not_rewind_counter(self, backend):
+        backend.get_address_at_index("inv", 5)
+        backend.get_address_at_index("inv", 1)
+        assert backend._next_index == 6
+
+    def test_negative_index_rejected(self, backend):
+        with pytest.raises(AddressGenerationError, match="non-negative"):
+            backend.get_address_at_index("inv", -1)
 
 
 # ---------------------------------------------------------------------------
@@ -178,40 +243,132 @@ class TestAddressGeneration:
 
 class TestCheckPayment:
     def test_not_found(self, backend, fake_session):
-        fake_session.queue(mempool_ok(funded=0, spent=0, tx_count=0))
+        fake_session.queue(tx_list(), tip_height())
         result = backend.check_payment("bc1qtest", expected_sats=100_000)
         assert result.status == PaymentStatus.NOT_FOUND
         assert result.received_sats == 0
         assert result.confirmations == 0
+        assert result.txid is None
 
     def test_confirmed_exact(self, backend, fake_session):
-        fake_session.queue(mempool_ok(funded=100_000, spent=0, tx_count=1))
+        fake_session.queue(
+            tx_list(esplora_tx(100_000, block_height=TIP_HEIGHT - 5)),
+            tip_height(),
+        )
         result = backend.check_payment("bc1qtest", expected_sats=100_000)
         assert result.status == PaymentStatus.CONFIRMED
         assert result.received_sats == 100_000
+        assert result.confirmations == 6  # tip - height + 1
+        assert result.is_final is True
+        assert result.txid is not None
 
     def test_overpaid(self, backend, fake_session):
-        fake_session.queue(mempool_ok(funded=150_000, spent=0, tx_count=1))
+        fake_session.queue(
+            tx_list(esplora_tx(150_000, block_height=TIP_HEIGHT - 1)),
+            tip_height(),
+        )
         result = backend.check_payment("bc1qtest", expected_sats=100_000)
         assert result.status == PaymentStatus.OVERPAID
+        assert result.received_sats == 150_000
         assert result.is_final is True
 
     def test_underpaid(self, backend, fake_session):
-        fake_session.queue(mempool_ok(funded=50_000, spent=0, tx_count=1))
+        fake_session.queue(
+            tx_list(esplora_tx(50_000, block_height=TIP_HEIGHT - 1)),
+            tip_height(),
+        )
         result = backend.check_payment("bc1qtest", expected_sats=100_000)
         assert result.status == PaymentStatus.UNDERPAID
+        assert result.received_sats == 50_000
         assert result.is_final is False
 
     def test_pending_zero_conf(self, backend, fake_session):
-        fake_session.queue(mempool_mempool_only(funded=100_000, tx_count=1))
+        fake_session.queue(tx_list(esplora_tx(100_000)), tip_height())
         result = backend.check_payment("bc1qtest", expected_sats=100_000)
         assert result.status == PaymentStatus.PENDING
         assert result.confirmations == 0
         assert result.is_final is False
 
+    def test_partial_payments_accumulate(self, backend, fake_session):
+        fake_session.queue(
+            tx_list(
+                esplora_tx(60_000, block_height=TIP_HEIGHT - 3),
+                esplora_tx(40_000, block_height=TIP_HEIGHT - 1),
+            ),
+            tip_height(),
+        )
+        result = backend.check_payment("bc1qtest", expected_sats=100_000)
+        assert result.status == PaymentStatus.CONFIRMED
+        assert result.received_sats == 100_000
+        # Only the subset needed to cover the invoice counts: the 40k leg
+        # is the least-confirmed one in it, so 2 confirmations.
+        assert result.confirmations == 2
+
+    def test_unconfirmed_leg_keeps_payment_pending(self, backend, fake_session):
+        fake_session.queue(
+            tx_list(
+                esplora_tx(10_000, block_height=TIP_HEIGHT - 1),
+                esplora_tx(100_000),
+            ),
+            tip_height(),
+        )
+        result = backend.check_payment("bc1qtest", expected_sats=100_000)
+        assert result.status == PaymentStatus.PENDING
+        assert result.received_sats == 110_000
+        assert result.is_final is False
+
+    def test_outputs_to_other_addresses_ignored(self, backend, fake_session):
+        fake_session.queue(
+            tx_list(
+                esplora_tx(
+                    100_000,
+                    address="bc1qsomeoneelse",
+                    block_height=TIP_HEIGHT - 1,
+                    extra_outputs=[
+                        {"scriptpubkey_address": "bc1qtest", "value": 0}
+                    ],
+                )
+            ),
+            tip_height(),
+        )
+        result = backend.check_payment("bc1qtest", expected_sats=100_000)
+        assert result.status == PaymentStatus.NOT_FOUND
+
+    def test_multiple_outputs_to_same_address_sum(self, backend, fake_session):
+        fake_session.queue(
+            tx_list(
+                esplora_tx(
+                    50_000,
+                    block_height=TIP_HEIGHT - 1,
+                    extra_outputs=[
+                        {"scriptpubkey_address": "bc1qtest", "value": 50_000}
+                    ],
+                )
+            ),
+            tip_height(),
+        )
+        result = backend.check_payment("bc1qtest", expected_sats=100_000)
+        assert result.status == PaymentStatus.CONFIRMED
+        assert result.received_sats == 100_000
+
+    def test_min_confirmations_respected(self, backend, fake_session):
+        fake_session.queue(
+            tx_list(esplora_tx(100_000, block_height=TIP_HEIGHT - 1)),
+            tip_height(),
+        )
+        result = backend.check_payment(
+            "bc1qtest", expected_sats=100_000, min_confirmations=3
+        )
+        assert result.status == PaymentStatus.PENDING
+
     def test_http_error(self, backend, fake_session):
         fake_session.queue(http_error(500))
         with pytest.raises(PaymentCheckError, match="http 500"):
+            backend.check_payment("bc1qtest", expected_sats=100_000)
+
+    def test_tip_http_error(self, backend, fake_session):
+        fake_session.queue(tx_list(), http_error(503))
+        with pytest.raises(PaymentCheckError, match="http 503"):
             backend.check_payment("bc1qtest", expected_sats=100_000)
 
     def test_network_error(self, backend, fake_session):
@@ -224,6 +381,20 @@ class TestCheckPayment:
         r.json.side_effect = ValueError("nope")
         fake_session.queue(r)
         with pytest.raises(PaymentCheckError, match="not valid JSON"):
+            backend.check_payment("bc1qtest", expected_sats=100_000)
+
+    def test_non_list_payload(self, backend, fake_session):
+        r = Mock(status_code=200)
+        r.json.return_value = {"not": "a list"}
+        fake_session.queue(r)
+        with pytest.raises(PaymentCheckError, match="was not a list"):
+            backend.check_payment("bc1qtest", expected_sats=100_000)
+
+    def test_tip_not_integer(self, backend, fake_session):
+        r = Mock(status_code=200)
+        r.text = "not-a-number"
+        fake_session.queue(tx_list(), r)
+        with pytest.raises(PaymentCheckError, match="not an integer"):
             backend.check_payment("bc1qtest", expected_sats=100_000)
 
 

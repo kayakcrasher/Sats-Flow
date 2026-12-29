@@ -12,7 +12,7 @@ from satsflow.core.bitcoin_backends.base import (
     PaymentCheckError,
     PaymentStatus,
 )
-from satsflow.core.bitcoin_backends.public_api import PublicAPIBackend
+from satsflow.core.bitcoin_backends.public_api import PAGE_SIZE, PublicAPIBackend
 
 # ---------------------------------------------------------------------------
 # split_fee
@@ -396,6 +396,74 @@ class TestCheckPayment:
         fake_session.queue(tx_list(), r)
         with pytest.raises(PaymentCheckError, match="not an integer"):
             backend.check_payment("bc1qtest", expected_sats=100_000)
+
+
+# ---------------------------------------------------------------------------
+# Pagination and received-sats semantics
+# ---------------------------------------------------------------------------
+
+class TestTxPagination:
+    def test_follows_chain_pages(self, backend, fake_session):
+        # A full first page means there is at least one more behind it.
+        page1 = [
+            esplora_tx(1_000, block_height=TIP_HEIGHT - i - 1, txid=f"{i:064x}")
+            for i in range(PAGE_SIZE)
+        ]
+        page2 = [esplora_tx(1_000, block_height=TIP_HEIGHT - 40, txid="f" * 64)]
+        fake_session.queue(tx_list(*page1), tx_list(*page2), tip_height())
+
+        result = backend.check_payment("bc1qtest", expected_sats=26_000)
+
+        assert result.received_sats == 26_000
+        assert result.status == PaymentStatus.CONFIRMED
+        urls = [c["url"] for c in fake_session.calls]
+        assert urls[1].endswith(f"/txs/chain/{PAGE_SIZE - 1:064x}")
+
+    def test_short_page_does_not_paginate(self, backend, fake_session):
+        fake_session.queue(
+            tx_list(esplora_tx(1_000, block_height=TIP_HEIGHT - 1)), tip_height()
+        )
+        backend.check_payment("bc1qtest", expected_sats=1_000)
+        assert len(fake_session.calls) == 2
+        assert not any("/txs/chain/" in c["url"] for c in fake_session.calls)
+
+    def test_pagination_stops_on_empty_page(self, backend, fake_session):
+        page1 = [
+            esplora_tx(1_000, block_height=TIP_HEIGHT - i - 1, txid=f"{i:064x}")
+            for i in range(PAGE_SIZE)
+        ]
+        fake_session.queue(tx_list(*page1), tx_list(), tip_height())
+        result = backend.check_payment("bc1qtest", expected_sats=25_000)
+        assert result.received_sats == 25_000
+        assert result.status == PaymentStatus.CONFIRMED
+
+
+class TestReceivedSemantics:
+    def test_spending_does_not_revoke_a_paid_invoice(self, backend, fake_session):
+        # The creator sweeps the address after payment. The spend is a tx with
+        # no output back to us, so received_sats must stay put.
+        spend = {
+            "txid": "spend",
+            "status": {"confirmed": True, "block_height": TIP_HEIGHT - 2},
+            "vout": [
+                {"scriptpubkey_address": "bc1qcoldsweep", "value": 99_000}
+            ],
+        }
+        fake_session.queue(
+            tx_list(
+                esplora_tx(100_000, block_height=TIP_HEIGHT - 6, txid="pay"),
+                spend,
+            ),
+            tip_height(),
+        )
+        result = backend.check_payment("bc1qtest", expected_sats=100_000)
+        assert result.status == PaymentStatus.CONFIRMED
+        assert result.received_sats == 100_000
+
+    def test_get_balance_does_drop_spent_funds(self, backend, fake_session):
+        # Same situation from the balance API: swept means zero.
+        fake_session.queue(mempool_ok(funded=100_000, spent=100_000, tx_count=2))
+        assert backend.get_balance("bc1qtest") == 0
 
 
 # ---------------------------------------------------------------------------

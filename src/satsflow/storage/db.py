@@ -477,20 +477,36 @@ class Database:
         return self.get_user(user_id)
 
     def bump_btc_index(self, user_id: int) -> int:
-        """Atomically reserve the next BTC derivation index. Returns the used one."""
+        """Reserve the next BTC derivation index. Returns the index to use.
+
+        Single statement rather than SELECT-then-UPDATE: sync route handlers
+        run in a threadpool, so two invoices created at the same moment could
+        otherwise be handed the same index and share a receive address.
+        """
         cur = self._conn.execute(
-            "SELECT next_btc_index FROM users WHERE id = ?", (user_id,)
+            "UPDATE users SET next_btc_index = next_btc_index + 1 "
+            "WHERE id = ? RETURNING next_btc_index - 1",
+            (user_id,),
         )
         row = cur.fetchone()
         if row is None:
             raise NotFoundError(f"user {user_id} not found")
-        used = int(row["next_btc_index"] or 0)
+        self._conn.commit()
+        return int(row[0])
+
+    def release_btc_index(self, user_id: int, index: int) -> None:
+        """Hand back an index reserved by bump_btc_index() that was never used.
+
+        Only rewinds when this is still the newest reservation, so a failure
+        in one request can never recycle an index another request already
+        took.
+        """
         self._conn.execute(
-            "UPDATE users SET next_btc_index = ? WHERE id = ?",
-            (used + 1, user_id),
+            "UPDATE users SET next_btc_index = ? "
+            "WHERE id = ? AND next_btc_index = ?",
+            (index, user_id, index + 1),
         )
         self._conn.commit()
-        return used
 
     def set_fee_override(self, user_id: int, override: float | None) -> User:
         """Set a fee override (e.g. 0.01 for Friends of the Dev). NULL clears it."""

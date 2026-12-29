@@ -25,6 +25,9 @@ from satsflow.core.bitcoin_backends.base import (
 
 MEMPOOL_API = config.BTC_API_URL
 REQUEST_TIMEOUT = 8.0
+# Esplora serves 25 chain txs per page; follow /txs/chain until a short page.
+PAGE_SIZE = 25
+MAX_TX_PAGES = 8
 
 
 @dataclass
@@ -90,6 +93,13 @@ class PublicAPIBackend(BitcoinBackend):
         expected_sats: int,
         min_confirmations: int = 1,
     ) -> PaymentResult:
+        """Sum every output ever paid to `address` and classify the invoice.
+
+        `received_sats` is gross lifetime inflow: an output is counted when it
+        arrives and never subtracted again when the creator sweeps the funds,
+        so an invoice that was paid stays paid. This is deliberately *not* the
+        address balance — see get_balance() for that.
+        """
         try:
             txs = self._fetch_address_txs(address)
             tip_height = self._fetch_tip_height()
@@ -165,6 +175,11 @@ class PublicAPIBackend(BitcoinBackend):
         )
 
     def get_balance(self, address: str) -> int:
+        """Net unspent balance at `address` (funded minus spent).
+
+        Unlike check_payment(), this does drop outputs that have been spent
+        again, so it goes to zero once the funds are swept.
+        """
         stats = self._fetch_address_stats(address)
         chain = stats["chain_stats"]
         return chain.get("funded_txo_sum", 0) - chain.get("spent_txo_sum", 0)
@@ -198,7 +213,28 @@ class PublicAPIBackend(BitcoinBackend):
         }
 
     def _fetch_address_txs(self, address: str) -> list[dict]:
-        url = f"{MEMPOOL_API}/address/{address}/txs"
+        """Every tx touching `address`, following Esplora pagination.
+
+        /address/<addr>/txs returns one mempool page plus at most 25 chain
+        txs, so an address with a longer history would otherwise have its
+        earlier payments silently dropped from the total.
+        """
+        txs = self._fetch_json_list(f"{MEMPOOL_API}/address/{address}/txs", address)
+        for _ in range(MAX_TX_PAGES - 1):
+            if len(txs) < PAGE_SIZE:
+                break
+            last_txid = txs[-1].get("txid")
+            if not last_txid:
+                break
+            page = self._fetch_json_list(
+                f"{MEMPOOL_API}/address/{address}/txs/chain/{last_txid}", address
+            )
+            txs.extend(page)
+            if len(page) < PAGE_SIZE:
+                break
+        return txs
+
+    def _fetch_json_list(self, url: str, address: str) -> list[dict]:
         try:
             resp = self._session.get(url, timeout=REQUEST_TIMEOUT)
         except requests.RequestException as exc:

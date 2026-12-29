@@ -247,3 +247,52 @@ class TestLifecycle:
 
         with pytest.raises(NotFoundError):
             db.get_donation(d.id)
+
+
+# ---------------------------------------------------------------------------
+# BTC derivation index
+# ---------------------------------------------------------------------------
+
+class TestBtcIndex:
+    def test_bump_returns_sequential_indices(self, db):
+        c = db.create_user("alice", "Alice")
+        assert db.bump_btc_index(c.id) == 0
+        assert db.bump_btc_index(c.id) == 1
+        assert db.get_user(c.id).next_btc_index == 2
+
+    def test_bump_unknown_user_raises(self, db):
+        with pytest.raises(NotFoundError):
+            db.bump_btc_index(9999)
+
+    def test_release_rewinds_the_last_reservation(self, db):
+        c = db.create_user("alice", "Alice")
+        idx = db.bump_btc_index(c.id)
+        db.release_btc_index(c.id, idx)
+        assert db.bump_btc_index(c.id) == idx
+
+    def test_release_never_recycles_a_taken_index(self, db):
+        c = db.create_user("alice", "Alice")
+        first = db.bump_btc_index(c.id)
+        second = db.bump_btc_index(c.id)
+        # A stale release for `first` must not hand that index out again.
+        db.release_btc_index(c.id, first)
+        assert db.get_user(c.id).next_btc_index == second + 1
+        assert db.bump_btc_index(c.id) == second + 1
+
+    def test_two_handles_never_share_an_index(self):
+        fd, path = tempfile.mkstemp(suffix=".db")
+        os.close(fd)
+        try:
+            db1 = Database(path)
+            db2 = Database(path)
+            user = db1.create_user("alice", "Alice")
+            seen = {
+                db1.bump_btc_index(user.id),
+                db2.bump_btc_index(user.id),
+                db1.bump_btc_index(user.id),
+            }
+            assert seen == {0, 1, 2}
+            db1.close()
+            db2.close()
+        finally:
+            Path(path).unlink(missing_ok=True)

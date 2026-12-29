@@ -93,8 +93,14 @@ async def create_invoice(
                     detail="Add a Bitcoin watch-only account xpub in Settings first.",
                 )
             btc_index = db.bump_btc_index(user.id)
-            btc = Bitcoin(xpub=user.btc_xpub)
-            address = btc.new_address(label, derivation_index=btc_index)
+            try:
+                btc = Bitcoin(xpub=user.btc_xpub)
+                address = btc.new_address(label, derivation_index=btc_index)
+            except BitcoinError:
+                # Derivation failed, so the reserved index was never used:
+                # hand it back instead of leaving a hole in the sequence.
+                db.release_btc_index(user.id, btc_index)
+                raise
         else:
             address = _load_xmr().new_address(label)
     except (BitcoinError, MoneroError) as exc:
